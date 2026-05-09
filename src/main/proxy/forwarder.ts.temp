@@ -1,0 +1,161 @@
+/**
+ * Proxy Service Module - Request Forwarder
+ * Forwards requests to corresponding API based on provider configuration
+ */
+
+import axios, { AxiosRequestConfig, AxiosResponse, AxiosError } from 'axios'
+import http2 from 'http2'
+import { PassThrough } from 'stream'
+import { Account, Provider } from '../store/types'
+import { ForwardResult, ChatCompletionRequest, ImageGenerationRequest, ProxyContext } from './types'
+import { proxyStatusManager } from './status'
+import { storeManager } from '../store/store'
+import { DeepSeekAdapter } from './adapters/deepseek'
+import { DeepSeekStreamHandler } from './adapters/deepseek-stream'
+import { GLMAdapter, GLMStreamHandler } from './adapters/glm'
+import { KimiAdapter, KimiStreamHandler } from './adapters/kimi'
+import { MimoAdapter, MimoStreamHandler } from './adapters/mimo'
+import { QwenAdapter, QwenStreamHandler } from './adapters/qwen'
+import { QwenAiAdapter, QwenAiStreamHandler } from './adapters/qwen-ai'
+import { ZaiAdapter, ZaiStreamHandler } from './adapters/zai'
+import { MiniMaxAdapter, MiniMaxStreamHandler } from './adapters/minimax'
+import { PerplexityAdapter } from './adapters/perplexity'
+import { PerplexityStreamHandler } from './adapters/perplexity-stream'
+import { ToolCallingEngine } from './toolCalling/ToolCallingEngine'
+import type { ToolCallingTransformResult } from './toolCalling/types'
+import { sessionManager } from './sessionManager'
+import {
+  createContextManagementService,
+  SummaryGenerator,
+  type ChatMessage as ContextChatMessage,
+} from './services/contextManagementService'
+
+function shouldDeleteSession(): boolean {
+  return sessionManager.shouldDeleteAfterChat()
+}
+
+type ProviderForwarder = {
+  name: string
+  matches: (provider: Provider) => boolean
+  forward: (
+    request: ChatCompletionRequest,
+    account: Account,
+    provider: Provider,
+    actualModel: string,
+    startTime: number
+  ) => Promise<ForwardResult>
+}
+
+/**
+ * Request Forwarder
+ */
+export class RequestForwarder {
+  private axiosInstance = axios.create({
+    timeout: 120000,
+    maxBodyLength: Infinity,
+    maxContentLength: Infinity,
+  })
+
+  private readonly providerForwarders: ProviderForwarder[] = [
+    {
+      name: 'deepseek',
+      matches: DeepSeekAdapter.isDeepSeekProvider,
+      forward: (request, account, provider, actualModel, startTime) =>
+        this.forwardDeepSeek(request, account, provider, actualModel, startTime),
+    },
+    {
+      name: 'glm',
+      matches: GLMAdapter.isGLMProvider,
+      forward: (request, account, provider, actualModel, startTime) =>
+        this.forwardGLM(request, account, provider, actualModel, startTime),
+    },
+    {
+      name: 'kimi',
+      matches: KimiAdapter.isKimiProvider,
+      forward: (request, account, provider, actualModel, startTime) =>
+        this.forwardKimi(request, account, provider, actualModel, startTime),
+    },
+    {
+      name: 'qwen',
+      matches: QwenAdapter.isQwenProvider,
+      forward: (request, account, provider, actualModel, startTime) =>
+        this.forwardQwen(request, account, provider, actualModel, startTime),
+    },
+    {
+      name: 'qwen-ai',
+      matches: QwenAiAdapter.isQwenAiProvider,
+      forward: (request, account, provider, actualModel, startTime) =>
+        this.forwardQwenAi(request, account, provider, actualModel, startTime),
+    },
+    {
+      name: 'zai',
+      matches: ZaiAdapter.isZaiProvider,
+      forward: (request, account, provider, actualModel, startTime) =>
+        this.forwardZai(request, account, provider, actualModel, startTime),
+    },
+    {
+      name: 'minimax',
+      matches: MiniMaxAdapter.isMiniMaxProvider,
+      forward: (request, account, provider, actualModel, startTime) =>
+        this.forwardMiniMax(request, account, provider, actualModel, startTime),
+    },
+    {
+      name: 'mimo',
+      matches: MimoAdapter.isMimoProvider,
+      forward: (request, account, provider, actualModel, startTime) =>
+        this.forwardMimo(request, account, provider, actualModel, startTime),
+    },
+    {
+      name: 'perplexity',
+      matches: PerplexityAdapter.isPerplexityProvider,
+      forward: (request, account, provider, actualModel, startTime) =>
+        this.forwardPerplexity(request, account, provider, actualModel, startTime),
+    },
+  ]
+  
+  // ... (reszta kodu bez zmian do forwardChatCompletion)
+
+  /**
+   * Forward Image Generation Request
+   */
+  async forwardImageGeneration(
+    request: ImageGenerationRequest,
+    account: Account,
+    provider: Provider,
+    context: ProxyContext
+  ): Promise<ForwardResult> {
+    const startTime = Date.now();
+
+    // Na razie tylko dla Qwen
+    if (QwenAdapter.isQwenProvider(provider)) {
+      try {
+        const adapter = new QwenAdapter(provider, account);
+        const result = await adapter.imageGeneration(request);
+        
+        return {
+          success: true,
+          status: 200,
+          body: result,
+          latency: Date.now() - startTime,
+        };
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Unknown error during image generation',
+          latency: Date.now() - startTime,
+        };
+      }
+    }
+
+    return {
+      success: false,
+      error: 'Image generation is not supported for this provider.',
+      latency: Date.now() - startTime,
+    };
+  }
+
+  // ... (reszta kodu)
+}
+
+export const requestForwarder = new RequestForwarder()
+export default requestForwarder

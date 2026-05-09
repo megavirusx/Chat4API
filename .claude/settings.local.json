@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:chat2api-doc.vercel.app)",
+      "WebFetch(domain:127.0.0.1)",
+      "Bash(curl *)",
+      "Bash(gh repo *)",
+      "WebFetch(domain:github.com)"
+    ]
+  }
+}
