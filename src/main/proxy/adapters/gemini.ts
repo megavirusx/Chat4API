@@ -2,6 +2,8 @@ import axios, { AxiosResponse } from 'axios'
 import { Account, Provider } from '../../store/types'
 import { PassThrough } from 'stream'
 import { createBaseChunk } from '../utils/streamToolHandler'
+import { oauthManager } from '../../oauth/manager'
+import { storeManager } from '../../store/store'
 
 interface GeminiMessage {
   role: 'user' | 'model'
@@ -42,17 +44,91 @@ export class GeminiAdapter {
   private provider: Provider
   private account: Account
   private apiKey: string
+  private refreshToken: string
+  private expiresAt: number
 
   constructor(provider: Provider, account: Account) {
     this.provider = provider
     this.account = account
-    // Support both OAuth token (accessToken) and raw API key (apiKey)
-    this.apiKey = account.credentials.accessToken || account.credentials.apiKey || ''
+    // Support OAuth token (accessToken/access_token) and raw API key (apiKey)
+    this.apiKey = account.credentials.accessToken || account.credentials.access_token || account.credentials.apiKey || ''
+    this.refreshToken = account.credentials.refresh_token || ''
+    this.expiresAt = parseInt(account.credentials.obtained_at || '0', 10) + (parseInt(account.credentials.expires_in || '3600', 10) * 1000)
+    console.log('[Gemini ctor] account.id=%s, credKeys=%o, hasRefresh=%s, obtainedAt=%s, expiresIn=%s',
+      account.id,
+      Object.keys(account.credentials),
+      this.refreshToken ? `yes(${this.refreshToken.length}ch)` : 'NO',
+      account.credentials.obtained_at,
+      account.credentials.expires_in)
   }
 
   // Helper to check if token is OAuth token (Bearer format) vs API key
   private isOAuthToken(token: string): boolean {
     return token.startsWith('ya29.') || token.startsWith('eyJ')
+  }
+
+  // Refresh 5 minutes before actual expiry to avoid race conditions
+  private static readonly REFRESH_SKEW_MS = 5 * 60 * 1000
+
+  // Helper to ensure token is valid (refresh if expired or near expiry)
+  private async ensureValidToken(forceRefresh = false): Promise<void> {
+    const now = Date.now()
+    const expiresInMs = this.expiresAt - now
+    const isNearExpiry = expiresInMs <= GeminiAdapter.REFRESH_SKEW_MS
+
+    console.log('[Gemini] ensureValidToken:', {
+      isOAuth: this.isOAuthToken(this.apiKey),
+      expiresAt: this.expiresAt,
+      expiresInSec: Math.floor(expiresInMs / 1000),
+      isNearExpiry,
+      forceRefresh,
+    })
+
+    if (!this.isOAuthToken(this.apiKey)) return
+    if (!isNearExpiry && !forceRefresh) return
+
+    if (!this.refreshToken) {
+      throw new Error('Cannot refresh token: no refresh_token available')
+    }
+
+    try {
+      const refreshResult = await oauthManager.refreshToken('gemini', 'gemini', {
+        refresh_token: this.refreshToken,
+      })
+
+      if (!refreshResult || !refreshResult.value) {
+        throw new Error('Token refresh failed: no new access_token received')
+      }
+
+      this.apiKey = refreshResult.value
+      this.expiresAt = refreshResult.expiresAt || (now + 3600 * 1000)
+
+      if (refreshResult.refreshToken) {
+        this.refreshToken = refreshResult.refreshToken
+        this.account.credentials.refresh_token = refreshResult.refreshToken
+      }
+
+      const obtainedAt = refreshResult.extra?.obtained_at || String(now)
+      const expiresIn = Math.floor((this.expiresAt - now) / 1000)
+
+      // FIX: persist refreshed credentials to disk so they survive app restart
+      this.account.credentials.access_token = this.apiKey
+      this.account.credentials.accessToken = this.apiKey
+      this.account.credentials.obtained_at = obtainedAt
+      this.account.credentials.expires_in = String(expiresIn)
+
+      try {
+        storeManager.updateAccount(this.account.id, {
+          credentials: { ...this.account.credentials },
+        })
+        console.log('[Gemini] Token refreshed and persisted', { newExpiresAt: this.expiresAt })
+      } catch (persistErr) {
+        console.error('[Gemini] Token refreshed but persist failed:', persistErr)
+      }
+    } catch (error) {
+      console.error('[Gemini] Token refresh failed:', error)
+      throw new Error(`Token refresh failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   // Helper to transform OpenAI messages to Gemini format
@@ -68,8 +144,16 @@ export class GeminiAdapter {
       throw new Error('Gemini API Key not configured')
     }
 
+    // Ensure OAuth token is valid (refresh if expired)
+    await this.ensureValidToken()
+
     const model = request.model || 'gemini-2.0-flash'
-    const url = `${this.provider.apiEndpoint}/v1beta/models/${model}:generateContent`
+
+    // Use Vertex AI endpoint for OAuth tokens (ya29.xxx), AI Studio for API keys
+    const usingOAuth = this.isOAuthToken(this.apiKey)
+    const url = usingOAuth
+      ? `https://us-central1-aiplatform.googleapis.com/v1/projects/openclaw-megavirusx/locations/us-central1/publishers/google/models/${model}:generateContent`
+      : `${this.provider.apiEndpoint}/v1beta/models/${model}:generateContent`
 
     const requestBody: GeminiChatRequest = {
       contents: this.transformMessages(request.messages),
@@ -96,27 +180,58 @@ export class GeminiAdapter {
       ),
     }
 
+    // Helper: rebuild auth headers after refresh
+    const buildHeaders = (): Record<string, string> => ({
+      'Content-Type': 'application/json',
+      ...(this.isOAuthToken(this.apiKey)
+        ? { 'Authorization': `Bearer ${this.apiKey}` }
+        : { 'x-goog-api-key': this.apiKey }
+      ),
+    })
+
     // Determine if streaming
     const isStreaming = request.stream === true
     if (isStreaming) {
       requestBody.generationConfig = requestBody.generationConfig || {}
-      // For streaming, use streaming endpoint
-      const streamUrl = `${url}?alt=sse`
+      const streamUrl = usingOAuth
+        ? url.replace(':generateContent', ':streamGenerateContent')
+        : `${url}?alt=sse`
 
-      const response = await axios.post(streamUrl, requestBody, {
+      let response = await axios.post(streamUrl, requestBody, {
         headers,
         responseType: 'stream',
         validateStatus: () => true,
       })
 
+      // FIX: auto-refresh and retry once on 401 (OAuth only)
+      if (response.status === 401 && usingOAuth) {
+        console.log('[Gemini] Stream 401 → forcing refresh and retry')
+        await this.ensureValidToken(true)
+        response = await axios.post(streamUrl, requestBody, {
+          headers: buildHeaders(),
+          responseType: 'stream',
+          validateStatus: () => true,
+        })
+      }
+
       return { response }
     }
 
     // Non-streaming request
-    const response = await axios.post(url, requestBody, {
+    let response = await axios.post(url, requestBody, {
       headers,
       validateStatus: () => true,
     })
+
+    // FIX: auto-refresh and retry once on 401 (OAuth only)
+    if (response.status === 401 && usingOAuth) {
+      console.log('[Gemini] 401 → forcing refresh and retry')
+      await this.ensureValidToken(true)
+      response = await axios.post(url, requestBody, {
+        headers: buildHeaders(),
+        validateStatus: () => true,
+      })
+    }
 
     // Transform Gemini response to OpenAI format
     if (response.status === 200) {

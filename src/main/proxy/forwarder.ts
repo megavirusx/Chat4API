@@ -1334,9 +1334,8 @@ export class RequestForwarder {
         }
       }
 
-      const handler = new GeminiStreamHandler(actualModel)
-
       if (request.stream) {
+        const handler = new GeminiStreamHandler(actualModel)
         const transformedStream = await handler.handleStream(response.data)
 
         return {
@@ -1349,7 +1348,8 @@ export class RequestForwarder {
         }
       }
 
-      const result = await handler.handleNonStream(response.data)
+      // Non-streaming: adapter already transformed response.data to OpenAI format
+      const result = response.data
 
       this.applyToolCallsToResponse(result, transformed)
 

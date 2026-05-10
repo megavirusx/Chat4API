@@ -71,6 +71,9 @@ function mapOAuthCredentials(providerId: string | undefined, credentials: Record
     'qwen-ai': 'tongyi_sso_ticket',
     'zai': 'tongyi_sso_ticket',
     'perplexity': '__Secure-next-auth.session-token',
+    'kimi': 'token',
+    'mimo': 'serviceToken',
+    'gemini': 'access_token',
   }
 
   const providerFieldNames: Record<string, string> = {
@@ -80,6 +83,9 @@ function mapOAuthCredentials(providerId: string | undefined, credentials: Record
     'qwen-ai': 'ticket',
     'zai': 'ticket',
     'perplexity': 'sessionToken',
+    'kimi': 'token',
+    'mimo': 'service_token',
+    'gemini': 'access_token',
   }
 
   const oauthKey = credentialKeyMap[providerId]
@@ -98,6 +104,11 @@ function mapOAuthCredentials(providerId: string | undefined, credentials: Record
         }
       }
       console.log('[mapOAuthCredentials] Mapped', oauthKey, 'to', fieldName)
+      // Gemini OAuth needs refresh_token + obtained_at + expires_in to support automatic refresh.
+      // Preserve all OAuth fields alongside the mapped token.
+      if (providerId === 'gemini') {
+        return { ...credentials, [fieldName]: tokenValue }
+      }
       return { [fieldName]: tokenValue }
     }
   }
@@ -165,6 +176,8 @@ export function AddProviderDialog({
   const [isValidating, setIsValidating] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [isOAuthLoading, setIsOAuthLoading] = useState(false)
+  const [callbackUrl, setCallbackUrl] = useState<string>('')
+  const [oauthStep, setOAuthStep] = useState<'idle' | 'url_waiting' | 'done'>('idle')
   const [validationResult, setValidationResult] = useState<{
     valid?: boolean
     error?: string
@@ -440,7 +453,7 @@ export function AddProviderDialog({
       : providers.find((p) => p.id === selectedProvider)
     : null
 
-  const supportsOAuth = selectedProviderData && ['deepseek', 'glm', 'kimi', 'mimo', 'minimax', 'qwen', 'qwen-ai', 'zai', 'perplexity'].includes(selectedProviderData.id)
+  const supportsOAuth = selectedProviderData && ['deepseek', 'glm', 'kimi', 'mimo', 'minimax', 'qwen', 'qwen-ai', 'zai', 'perplexity', 'gemini'].includes(selectedProviderData.id)
 
   const toggleModelExpansion = (providerId: string) => {
     setExpandedModels(prev => {
@@ -543,8 +556,64 @@ export function AddProviderDialog({
     }
   }
 
+  const handleGeminiOAuth = async () => {
+    if (!selectedProviderData) return
+    setIsOAuthLoading(true)
+    setOAuthStatus(t('providers.openingLoginWindow'))
+    setOAuthStep('url_waiting')
+    try {
+      const url = await window.electronAPI?.oauth.getOAuthUrl(selectedProviderData.id, selectedProviderData.id as ProviderVendor)
+      if (url) {
+        await window.electronAPI?.invoke('app:openExternal', url)
+        setOAuthStatus(t('providers.pasteCallbackUrl'))
+        setIsOAuthLoading(false)
+      } else {
+        setOAuthStatus(t('providers.loginFailed'))
+        setIsOAuthLoading(false)
+        setOAuthStep('idle')
+      }
+    } catch (error) {
+      setOAuthStatus(error instanceof Error ? error.message : t('providers.loginFailed'))
+      setIsOAuthLoading(false)
+      setOAuthStep('idle')
+    }
+  }
+
+  const handleGeminiCallback = async () => {
+    if (!selectedProviderData || !callbackUrl.trim()) return
+    setIsOAuthLoading(true)
+    setOAuthStatus(t('providers.loggingIn'))
+    try {
+      const result = await window.electronAPI?.oauth.loginWithCallback(
+        selectedProviderData.id,
+        selectedProviderData.id as ProviderVendor,
+        callbackUrl.trim()
+      )
+      if (result?.success && result.credentials) {
+        const mappedCredentials = mapOAuthCredentials(selectedProviderData.id, result.credentials)
+        setCredentials(mappedCredentials)
+        setOAuthStatus(t('providers.loginSuccess'))
+        setOAuthStep('done')
+        if (result.accountInfo) setValidationResult({ valid: true, userInfo: result.accountInfo })
+      } else {
+        setOAuthStatus(result?.error || t('providers.loginFailed'))
+      }
+    } catch (error) {
+      setOAuthStatus(error instanceof Error ? error.message : t('providers.loginFailed'))
+    } finally {
+      setIsOAuthLoading(false)
+    }
+  }
+
   const handleOpenOAuthBrowser = async () => {
     if (!selectedProviderData) return
+
+    // Gemini uses Remote Browser Mode (PKCE via system browser)
+    if (selectedProviderData.id === 'gemini') {
+      handleGeminiOAuth()
+      return
+    }
+
     
     setIsOAuthLoading(true)
     setOAuthStatus(t('providers.openingLoginWindow'))
@@ -1118,37 +1187,72 @@ export function AddProviderDialog({
             </TabsContent>
 
             <TabsContent value="oauth" className="mt-4">
-              <div className="flex flex-col items-center justify-center py-6 space-y-4">
-                <div className="text-center">
-                  <p className="text-sm text-muted-foreground mb-4">
-                    {t('providers.clickToOpenOAuth')}
+              {selectedProviderData?.id === 'gemini' ? (
+                <div className="flex flex-col items-center justify-center py-4 space-y-4">
+                  <p className="text-sm text-muted-foreground text-center">
+                    {t('providers.geminiOAuthStep1')}
                   </p>
-                  <p className="text-xs text-muted-foreground">
-                    {t('providers.oauthAutoCapture')}
-                  </p>
-                </div>
-                <Button 
-                  onClick={handleOpenOAuthBrowser}
-                  disabled={isOAuthLoading}
-                >
-                  {isOAuthLoading ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      {oauthStatus || t('providers.loggingIn')}
-                    </>
-                  ) : (
-                    <>
-                      <ExternalLink className="mr-2 h-4 w-4" />
-                      {t('providers.openOAuthLogin')}
-                    </>
+                  <Button onClick={handleOpenOAuthBrowser} disabled={isOAuthLoading}>
+                    {isOAuthLoading ? (
+                      <><Loader2 className="mr-2 h-4 w-4 animate-spin" />{oauthStatus}</>
+                    ) : (
+                      <><ExternalLink className="mr-2 h-4 w-4" />{t('providers.openGoogleLogin')}</>
+                    )}
+                  </Button>
+                  {oauthStep === 'url_waiting' && (
+                    <div className="w-full space-y-2">
+                      <p className="text-xs text-muted-foreground text-center">{t('providers.geminiOAuthStep2')}</p>
+                      <input
+                        className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        placeholder="http://localhost:8085/oauth2callback?code=..."
+                        value={callbackUrl}
+                        onChange={(e) => setCallbackUrl(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && handleGeminiCallback()}
+                      />
+                      <Button className="w-full" onClick={handleGeminiCallback} disabled={isOAuthLoading || !callbackUrl.trim()}>
+                        {isOAuthLoading ? (
+                          <><Loader2 className="mr-2 h-4 w-4 animate-spin" />{t('providers.loggingIn')}</>
+                        ) : t('providers.confirmCallbackUrl')}
+                      </Button>
+                    </div>
                   )}
-                </Button>
-                {oauthStatus && !isOAuthLoading && (
-                  <p className={`text-sm ${validationResult.valid ? 'text-green-600' : 'text-red-500'}`}>
-                    {oauthStatus}
-                  </p>
-                )}
-              </div>
+                  {oauthStatus && !isOAuthLoading && (
+                    <p className={`text-sm ${validationResult.valid ? 'text-green-600' : 'text-red-500'}`}>{oauthStatus}</p>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center py-6 space-y-4">
+                  <div className="text-center">
+                    <p className="text-sm text-muted-foreground mb-4">
+                      {t('providers.clickToOpenOAuth')}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {t('providers.oauthAutoCapture')}
+                    </p>
+                  </div>
+                  <Button
+                    onClick={handleOpenOAuthBrowser}
+                    disabled={isOAuthLoading}
+                  >
+                    {isOAuthLoading ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        {oauthStatus || t('providers.loggingIn')}
+                      </>
+                    ) : (
+                      <>
+                        <ExternalLink className="mr-2 h-4 w-4" />
+                        {t('providers.openOAuthLogin')}
+                      </>
+                    )}
+                  </Button>
+                  {oauthStatus && !isOAuthLoading && (
+                    <p className={`text-sm ${validationResult.valid ? 'text-green-600' : 'text-red-500'}`}>
+                      {oauthStatus}
+                    </p>
+                  )}
+                </div>
+              )}
             </TabsContent>
           </Tabs>
         ) : (

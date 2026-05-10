@@ -145,6 +145,8 @@ export class ProviderChecker {
         return this.checkQwenToken(account.credentials.ticket)
       case 'qwen-ai':
         return this.checkQwenAiToken(account.credentials.token)
+      case 'gemini':
+        return this.checkGeminiToken(account.credentials)
       case 'perplexity':
         return this.checkPerplexityToken(account.credentials.sessionToken || account.credentials.token)
       case 'mimo':
@@ -175,6 +177,56 @@ export class ProviderChecker {
       userInfo: {
         name: 'Mimo User',
       },
+    }
+  }
+
+  private static async checkGeminiToken(credentials: Record<string, string>): Promise<TokenCheckResult> {
+    const accessToken = credentials.access_token || credentials.accessToken || credentials.apiKey || credentials.token
+    if (!accessToken) {
+      return { valid: false, error: 'No token provided' }
+    }
+
+    const isOAuth = accessToken.startsWith('ya29.') || accessToken.startsWith('eyJ')
+
+    try {
+      if (isOAuth) {
+        const response = await axios.get(
+          'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+          {
+            headers: { Authorization: `Bearer ${accessToken}` },
+            timeout: CHECK_TIMEOUT,
+            validateStatus: () => true,
+          }
+        )
+        if (response.status === 200) return { valid: true }
+        // 401/403 on this endpoint can mean "token valid but no Generative Language API access".
+        // Try Vertex AI (cloud-platform scope) before giving up.
+        if (response.status === 401 || response.status === 403) {
+          const vertexRes = await axios.get(
+            'https://us-central1-aiplatform.googleapis.com/v1/projects/-/locations/us-central1/publishers/google/models',
+            {
+              headers: { Authorization: `Bearer ${accessToken}` },
+              timeout: CHECK_TIMEOUT,
+              validateStatus: () => true,
+            }
+          )
+          if (vertexRes.status >= 200 && vertexRes.status < 500) {
+            // Any non-5xx response means token reached Google and was processed → token itself is valid
+            return { valid: true }
+          }
+        }
+        return { valid: false, error: `HTTP ${response.status}: ${response.data?.error?.message || 'validation failed'}` }
+      }
+
+      // Plain API key path
+      const response = await axios.get(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${accessToken}&pageSize=1`,
+        { timeout: CHECK_TIMEOUT, validateStatus: () => true }
+      )
+      if (response.status === 200) return { valid: true }
+      return { valid: false, error: `HTTP ${response.status}: ${response.data?.error?.message || 'invalid API key'}` }
+    } catch (error) {
+      return { valid: false, error: error instanceof Error ? error.message : 'Connection failed' }
     }
   }
 

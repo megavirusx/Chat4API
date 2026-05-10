@@ -112,7 +112,7 @@ Tokens are stored encrypted via Electron safeStorage.
 
 The app uses the following OAuth configuration:
 
-- **Client ID**: `681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com`
+- **Client ID**: loaded from `.env` as `MAIN_VITE_GOOGLE_OAUTH_CLIENT_ID` (see `.env.example`)
 - **Redirect URI**: `http://localhost:8085/oauth2callback`
 - **Scopes**:
   - `https://www.googleapis.com/auth/cloud-platform`
